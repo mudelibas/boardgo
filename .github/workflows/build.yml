@@ -1,0 +1,102 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: "3.12" }
+      - name: Known vulnerabilities in dependencies
+        # CVE-2026-137940 is in Pillow's ImageMath, which BoardGo does not use. No fixed release yet.
+        run: |
+          python -m pip install pip-audit
+          pip-audit --no-deps --disable-pip -r requirements.txt --ignore-vuln CVE-2026-137940
+
+  mac:  # one app for Apple Silicon and Intel
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: "3.12" }
+      - run: python -m pip install -r requirements-build.txt
+      - run: python build/mac_universal.py prepare
+      - run: python -m unittest discover -s tests -t .
+        env:
+          DYLD_FALLBACK_LIBRARY_PATH: ${{ github.workspace }}/build/native/lib
+      - run: python build/build.py
+      - name: Every file runs on both processors
+        run: python build/mac_universal.py check
+      - name: Open the packaged app and export every format (Apple Silicon)
+        run: arch -arm64 ./dist/BoardGo.app/Contents/MacOS/BoardGo --self-test
+        timeout-minutes: 3
+      - name: Open the packaged app and export every format (Intel)
+        run: arch -x86_64 ./dist/BoardGo.app/Contents/MacOS/BoardGo --self-test
+        timeout-minutes: 5
+      - name: Make DMG
+        run: |
+          mkdir dmg && cp -R dist/BoardGo.app dmg/ && ln -s /Applications dmg/Applications
+          hdiutil create -volname BoardGo -srcfolder dmg -ov -format UDZO "BoardGo-Mac.dmg"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac
+          path: BoardGo-Mac.dmg
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: "3.12" }
+      - name: Install cairo (MSYS2)
+        run: |
+          /c/msys64/usr/bin/pacman -S --noconfirm --needed mingw-w64-x86_64-cairo
+          echo "C:\\msys64\\mingw64\\bin" >> "$GITHUB_PATH"
+      - run: python -m pip install -r requirements-build.txt
+      - run: python -m unittest discover -s tests -t .
+      - run: python build/build.py
+        env:
+          BOARDGO_CAIRO_BIN: C:\msys64\mingw64\bin
+      - run: mv dist/BoardGo.exe BoardGo-Windows.exe
+      - name: Open the packaged app and export every format
+        # Without MSYS2 on PATH, as on a user's computer
+        run: PATH="/c/Windows/System32:/usr/bin" ./BoardGo-Windows.exe --self-test
+        timeout-minutes: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: BoardGo-Windows.exe
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [audit, mac, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { path: out, merge-multiple: true }
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "- **Mac** (Apple Silicon and Intel, macOS 11 or later): BoardGo-Mac.dmg"
+            echo "- **Windows** (10 or later): BoardGo-Windows.exe"
+            echo; echo "SHA-256:"; echo '```'; (cd out && sha256sum *); echo '```'
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" out/* -R "$GITHUB_REPOSITORY" \
+            --title "BoardGo ${GITHUB_REF_NAME#v}" --notes-file notes.md

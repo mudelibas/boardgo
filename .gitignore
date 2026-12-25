@@ -1,0 +1,12 @@
+venv/
+__pycache__/
+*.pyc
+dist/
+build/__pycache__/
+build/build/
+*.spec.bak
+.env
+.DS_Store
+build/mac/
+build/windows/
+build/native/
